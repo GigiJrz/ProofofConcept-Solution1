@@ -210,12 +210,3 @@ systemctl start image-upload
 
 4. Grab the outputs and upload your HTML fileOnce the CLI command returns (or the console shows CREATE_COMPLETE), get the generated bucket name: aws cloudformation describe-stacks --stack-name sandbox-tgw-cloudfront --query "Stacks[0].Outputs" --output table — this prints all the outputs, including HtmlBucketName. Then upload: aws s3 cp ./index.html s3://<the-bucket-name-from-above>/index.html. Within about 15 seconds the EC2 instance's retry loop picks it up and starts the app.
 
-
-Discount codes
-COMEBACK60
-
- SAVEPS50
-
- NEWSKILLS50
-
-  ruchi-kaushik@pluralsight.com
