@@ -1,0 +1,552 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Sandbox architecture: App VPC (private EC2 behind CloudFront VPC origin,
+  outbound routed via Transit Gateway) + Egress VPC (NAT Gateway + IGW) +
+  Transit Gateway connecting them. Mirrors the compliance pattern of
+  "outbound via TGW, inbound via IGW/CloudFront" for testing purposes.
+
+Parameters:
+  AppVpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+  AppPrivateSubnetCidr:
+    Type: String
+    Default: 10.0.1.0/24
+  AppTgwSubnetCidr:
+    Type: String
+    Default: 10.0.2.0/28
+  EgressVpcCidr:
+    Type: String
+    Default: 10.1.0.0/16
+  EgressPublicSubnetCidr:
+    Type: String
+    Default: 10.1.1.0/24
+  EgressTgwSubnetCidr:
+    Type: String
+    Default: 10.1.2.0/28
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  CloudFrontOriginPrefixListId:
+    Type: String
+    Description: >
+      Managed prefix list ID for com.amazonaws.global.cloudfront.origin-facing.
+      Find it with: aws ec2 describe-managed-prefix-lists --query
+      "PrefixLists[?PrefixListName=='com.amazonaws.global.cloudfront.origin-facing'].PrefixListId"
+      --output text
+
+Resources:
+
+  ########################################
+  # App VPC
+  ########################################
+  AppVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref AppVpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: app-vpc }
+
+  AppIGW:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: app-igw-unused }
+
+  AppIGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref AppVPC
+      InternetGatewayId: !Ref AppIGW
+      # Intentionally attached but never referenced in a route table.
+      # Required so CloudFront VPC origins can be created against this VPC.
+
+  AppPrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref AppVPC
+      CidrBlock: !Ref AppPrivateSubnetCidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - { Key: Name, Value: app-private-subnet }
+
+  AppTgwSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref AppVPC
+      CidrBlock: !Ref AppTgwSubnetCidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - { Key: Name, Value: app-tgw-subnet }
+
+  AppPrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref AppVPC
+      Tags:
+        - { Key: Name, Value: app-private-rt }
+
+  AppPrivateRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppPrivateSubnet
+      RouteTableId: !Ref AppPrivateRouteTable
+
+  AppTgwRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref AppVPC
+      Tags:
+        - { Key: Name, Value: app-tgw-rt }
+
+  AppTgwRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppTgwSubnet
+      RouteTableId: !Ref AppTgwRouteTable
+
+  ########################################
+  # Egress VPC (simulates the centralized/shared account)
+  ########################################
+  EgressVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref EgressVpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: egress-vpc }
+
+  EgressIGW:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: egress-igw }
+
+  EgressIGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref EgressVPC
+      InternetGatewayId: !Ref EgressIGW
+
+  EgressPublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref EgressVPC
+      CidrBlock: !Ref EgressPublicSubnetCidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - { Key: Name, Value: egress-public-subnet }
+
+  EgressTgwSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref EgressVPC
+      CidrBlock: !Ref EgressTgwSubnetCidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - { Key: Name, Value: egress-tgw-subnet }
+
+  EgressPublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref EgressVPC
+      Tags:
+        - { Key: Name, Value: egress-public-rt }
+
+  EgressPublicRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref EgressPublicSubnet
+      RouteTableId: !Ref EgressPublicRouteTable
+
+  EgressPublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: EgressIGWAttachment
+    Properties:
+      RouteTableId: !Ref EgressPublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref EgressIGW
+
+  EgressTgwRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref EgressVPC
+      Tags:
+        - { Key: Name, Value: egress-tgw-rt }
+
+  EgressTgwRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref EgressTgwSubnet
+      RouteTableId: !Ref EgressTgwRouteTable
+
+  NatGatewayEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      SubnetId: !Ref EgressPublicSubnet
+      AllocationId: !GetAtt NatGatewayEIP.AllocationId
+      Tags:
+        - { Key: Name, Value: egress-nat }
+
+  EgressTgwDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref EgressTgwRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  ########################################
+  # Transit Gateway ("predefined TGW" for the sandbox)
+  ########################################
+  TransitGateway:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      Description: sandbox-tgw
+      DefaultRouteTableAssociation: disable
+      DefaultRouteTablePropagation: disable
+      Tags:
+        - { Key: Name, Value: sandbox-tgw }
+
+  AppVpcTgwAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: !Ref AppVPC
+      SubnetIds:
+        - !Ref AppTgwSubnet
+      Tags:
+        - { Key: Name, Value: app-vpc-attachment }
+
+  EgressVpcTgwAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: !Ref EgressVPC
+      SubnetIds:
+        - !Ref EgressTgwSubnet
+      Tags:
+        - { Key: Name, Value: egress-vpc-attachment }
+
+  TgwRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      Tags:
+        - { Key: Name, Value: sandbox-tgw-rt }
+
+  TgwRouteTableAssocApp:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref AppVpcTgwAttachment
+      TransitGatewayRouteTableId: !Ref TgwRouteTable
+
+  TgwRouteTableAssocEgress:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref EgressVpcTgwAttachment
+      TransitGatewayRouteTableId: !Ref TgwRouteTable
+
+  TgwRouteTablePropApp:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayAttachmentId: !Ref AppVpcTgwAttachment
+      TransitGatewayRouteTableId: !Ref TgwRouteTable
+
+  TgwRouteTablePropEgress:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayAttachmentId: !Ref EgressVpcTgwAttachment
+      TransitGatewayRouteTableId: !Ref TgwRouteTable
+
+  TgwDefaultRouteToEgress:
+    Type: AWS::EC2::TransitGatewayRoute
+    Properties:
+      TransitGatewayRouteTableId: !Ref TgwRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      TransitGatewayAttachmentId: !Ref EgressVpcTgwAttachment
+
+  ########################################
+  # Routes that depend on the TGW attachments existing
+  ########################################
+  AppPrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AppVpcTgwAttachment
+    Properties:
+      RouteTableId: !Ref AppPrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      TransitGatewayId: !Ref TransitGateway
+
+  EgressPublicReturnRoute:
+    Type: AWS::EC2::Route
+    DependsOn: EgressVpcTgwAttachment
+    Properties:
+      RouteTableId: !Ref EgressPublicRouteTable
+      DestinationCidrBlock: !Ref AppVpcCidr
+      TransitGatewayId: !Ref TransitGateway
+
+  ########################################
+  # S3 buckets + gateway endpoint
+  ########################################
+  HtmlBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # Name is auto-generated to avoid global-uniqueness collisions.
+      # After the stack is up, upload your local index.html here — see Outputs.
+
+  ImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref AppVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref AppPrivateRouteTable
+
+  ########################################
+  # EC2 instance (placeholder website)
+  ########################################
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from CloudFront VPC origin traffic only
+      VpcId: !Ref AppVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontOriginPrefixListId
+      Tags:
+        - { Key: Name, Value: sandbox-web-sg }
+
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: app-s3-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadHtmlBucket
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${HtmlBucket.Arn}/*
+              - Sid: WriteImagesBucket
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ImagesBucket.Arn}/*
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  WebInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: AppPrivateDefaultRoute
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.micro
+      SubnetId: !Ref AppPrivateSubnet
+      SecurityGroupIds:
+        - !Ref WebSecurityGroup
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      Tags:
+        - { Key: Name, Value: sandbox-web }
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            set -e
+
+            dnf update -y
+            dnf install -y nodejs npm
+
+            mkdir -p /home/ec2-user/app
+            cd /home/ec2-user/app
+
+            # The bucket may still be empty right after stack creation if you
+            # haven't run the "aws s3 cp" upload step yet. Poll until the
+            # object shows up instead of failing on the first try.
+            until aws s3 cp s3://${HtmlBucket}/index.html ./index.html; do
+              echo "index.html not in bucket yet, retrying in 15s..."
+              sleep 15
+            done
+
+            cat > package.json << 'EOF'
+            {
+              "name": "image-upload-app",
+              "version": "1.0.0",
+              "main": "server.js",
+              "dependencies": {
+                "express": "^4.19.2",
+                "multer": "^1.4.5-lts.1",
+                "@aws-sdk/client-s3": "^3.600.0",
+                "uuid": "^9.0.1"
+              }
+            }
+            EOF
+
+            npm install
+
+            cat > server.js << 'EOF'
+            const express = require('express');
+            const multer = require('multer');
+            const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+            const { v4: uuidv4 } = require('uuid');
+            const path = require('path');
+
+            const app = express();
+            const upload = multer({ storage: multer.memoryStorage() });
+            const s3 = new S3Client({ region: process.env.AWS_REGION });
+
+            const BUCKET = '${ImagesBucket}';
+
+            app.get('/', (req, res) => {
+              res.sendFile(path.join(__dirname, 'index.html'));
+            });
+
+            app.post('/upload', upload.single('image'), async (req, res) => {
+              try {
+                if (!req.file) {
+                  return res.status(400).json({ error: 'No file uploaded' });
+                }
+
+                const key = `uploads/${!uuidv4()}-${!req.file.originalname}`;
+
+                await s3.send(new PutObjectCommand({
+                  Bucket: BUCKET,
+                  Key: key,
+                  Body: req.file.buffer,
+                  ContentType: req.file.mimetype
+                }));
+
+                res.json({ message: 'Upload successful', key: key });
+              } catch (err) {
+                console.error(err);
+                res.status(500).json({ error: 'Upload failed' });
+              }
+            });
+
+            app.listen(80, () => {
+              console.log('Server running on port 80');
+            });
+            EOF
+
+            cat > /etc/systemd/system/image-upload.service << 'EOF'
+            [Unit]
+            Description=Image Upload Node App
+            After=network.target
+
+            [Service]
+            Type=simple
+            User=root
+            Environment=AWS_REGION=${AWS::Region}
+            WorkingDirectory=/home/ec2-user/app
+            ExecStart=/usr/bin/node server.js
+            Restart=always
+
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+
+            systemctl daemon-reload
+            systemctl enable image-upload
+            systemctl start image-upload
+
+  ########################################
+  # CloudFront VPC origin + distribution
+  ########################################
+  CFVpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: sandbox-web-vpc-origin
+        Arn: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${WebInstance}
+        HTTPPort: 80
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only
+
+  CFDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: sandbox-tgw-cloudfront
+        Origins:
+          - Id: sandbox-web-origin
+            DomainName: !GetAtt WebInstance.PrivateDnsName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt CFVpcOrigin.Id
+        DefaultCacheBehavior:
+          TargetOriginId: sandbox-web-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+
+Outputs:
+  CloudFrontDomainName:
+    Description: Browse to this to test the placeholder website
+    Value: !GetAtt CFDistribution.DomainName
+  WebInstanceId:
+    Value: !Ref WebInstance
+  NatGatewayPublicIp:
+    Description: The IP outbound traffic from the EC2 instance should egress with
+    Value: !GetAtt NatGatewayEIP.PublicIp
+  TransitGatewayId:
+    Value: !Ref TransitGateway
+  HtmlBucketName:
+    Description: Upload your local index.html here after the stack finishes deploying
+    Value: !Ref HtmlBucket
+  ImagesBucketName:
+    Description: The app uploads images here via the S3 gateway endpoint
+    Value: !Ref ImagesBucket

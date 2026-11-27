@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Image Upload (EC2 + S3)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: #f5f5f5;
+      color: #222;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      padding: 20px;
+    }
+    .card {
+      background: white;
+      border-radius: 12px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
+      padding: 40px;
+      max-width: 480px;
+      width: 100%;
+      text-align: center;
+    }
+    h1 { font-size: 1.6rem; margin-bottom: 8px; font-weight: 600; }
+    p { color: #666; margin-bottom: 28px; line-height: 1.5; }
+    .upload-area {
+      border: 2px dashed #ccc;
+      border-radius: 8px;
+      padding: 32px 20px;
+      margin-bottom: 20px;
+      transition: border-color 0.2s, background 0.2s;
+      cursor: pointer;
+    }
+    .upload-area:hover, .upload-area.dragover {
+      border-color: #0073bb;
+      background: #f0f7ff;
+    }
+    .upload-area input[type="file"] { display: none; }
+    .btn {
+      display: inline-block;
+      background: #0073bb;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      padding: 12px 24px;
+      font-size: 1rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .btn:hover { background: #005a94; }
+    .btn:disabled { background: #99c2e0; cursor: not-allowed; }
+    #preview { margin-top: 24px; display: none; }
+    #preview img {
+      max-width: 100%;
+      max-height: 280px;
+      border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+    }
+    #status { margin-top: 16px; font-size: 0.95rem; min-height: 24px; }
+    .success { color: #067d62; }
+    .error { color: #d13212; }
+    .info { color: #555; }
+    .note { margin-top: 28px; font-size: 0.85rem; color: #888; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Image Upload</h1>
+    <p>Upload small images → stored in S3 via EC2</p>
+
+    <div class="upload-area" id="dropZone">
+      <p style="margin-bottom: 16px;">Drag & drop an image here<br>or</p>
+      <button class="btn" id="chooseBtn" onclick="document.getElementById('fileInput').click()">
+        Choose Image
+      </button>
+      <input type="file" id="fileInput" accept="image/*">
+    </div>
+
+    <div id="preview">
+      <img id="previewImg" alt="Preview">
+    </div>
+
+    <div id="status"></div>
+
+    <p class="note">
+      Hosted on EC2 · Images stored in a separate S3 bucket
+    </p>
+  </div>
+
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const dropZone = document.getElementById('dropZone');
+    const preview = document.getElementById('preview');
+    const previewImg = document.getElementById('previewImg');
+    const statusEl = document.getElementById('status');
+    const chooseBtn = document.getElementById('chooseBtn');
+
+    const UPLOAD_URL = '/upload';
+
+    dropZone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropZone.classList.add('dragover');
+    });
+
+    dropZone.addEventListener('dragleave', () => {
+      dropZone.classList.remove('dragover');
+    });
+
+    dropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('dragover');
+      if (e.dataTransfer.files.length) {
+        fileInput.files = e.dataTransfer.files;
+        handleFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    fileInput.addEventListener('change', (e) => {
+      if (e.target.files.length) {
+        handleFile(e.target.files[0]);
+      }
+    });
+
+    async function handleFile(file) {
+      if (!file || !file.type.startsWith('image/')) {
+        setStatus('Please select an image file', 'error');
+        return;
+      }
+
+      // Local preview
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        previewImg.src = event.target.result;
+        preview.style.display = 'block';
+      };
+      reader.readAsDataURL(file);
+
+      // Real upload to EC2 backend
+      setStatus('Uploading...', 'info');
+      chooseBtn.disabled = true;
+
+      const formData = new FormData();
+      formData.append('image', file);
+
+      try {
+        const res = await fetch(UPLOAD_URL, {
+          method: 'POST',
+          body: formData
+        });
+
+        const data = await res.json();
+
+        if (!res.ok) {
+          throw new Error(data.error || 'Upload failed');
+        }
+
+        setStatus(`Uploaded successfully! Key: ${data.key || ''}`, 'success');
+      } catch (err) {
+        console.error(err);
+        setStatus(`Error: ${err.message}`, 'error');
+      } finally {
+        chooseBtn.disabled = false;
+      }
+    }
+
+    function setStatus(message, type) {
+      statusEl.textContent = message;
+      statusEl.className = type;
+    }
+  </script>
+</body>
+</html>
+
